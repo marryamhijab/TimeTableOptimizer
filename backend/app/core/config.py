@@ -3,6 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -23,6 +24,14 @@ class Settings(BaseSettings):
         "http://localhost:5173",
     ]
     log_level: str = "INFO"
+    allocation_upload_max_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        gt=0,
+        le=50 * 1024 * 1024,
+    )
+    allocation_upload_storage_directory: Path = (
+        BACKEND_ROOT / "storage" / "allocation-imports"
+    )
 
     model_config = SettingsConfigDict(
         env_file=BACKEND_ROOT / ".env",

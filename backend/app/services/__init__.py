@@ -1,1 +1,1 @@
-"""Application services for future business features."""
+"""Application services."""
