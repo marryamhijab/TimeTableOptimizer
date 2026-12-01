@@ -90,6 +90,7 @@ def create_app(
             + "/allocation-imports"
         ),
         max_file_bytes=app_settings.allocation_upload_max_bytes,
+        max_file_count=2,
     )
     application.include_router(
         health_router, prefix=app_settings.api_v1_prefix.rstrip("/")

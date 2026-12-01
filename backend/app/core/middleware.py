@@ -13,11 +13,14 @@ class AllocationUploadSizeLimitMiddleware:
         *,
         upload_path: str,
         max_file_bytes: int,
+        max_file_count: int = 1,
         multipart_overhead_bytes: int = 64 * 1024,
     ) -> None:
         self.app = app
         self.upload_path = upload_path.rstrip("/")
-        self.max_request_bytes = max_file_bytes + multipart_overhead_bytes
+        self.max_request_bytes = (
+            max_file_bytes * max_file_count + multipart_overhead_bytes
+        )
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if (

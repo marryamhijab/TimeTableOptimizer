@@ -13,8 +13,11 @@ from app.models.imports import (
     AllocationComponentType,
     AllocationActorIdentity,
     AllocationEntityMapping,
+    AllocationMatchMethod,
+    AllocationMatchStatus,
     AllocationRoomRequirements,
     AllocationScopeRevision,
+    AllocationSourceRole,
     AllocationValidationIssue,
     ConfirmedAllocationRowData,
     ImportFormat,
@@ -216,6 +219,8 @@ class AllocationImportResponse(AllocationImportSchema):
 class AllocationDraftRowResponse(AllocationImportSchema):
     row_id: UUID
     source_record_id: UUID
+    source_role: AllocationSourceRole = AllocationSourceRole.DEPARTMENT
+    source_filename: str | None = None
     source_sheet: str | None
     source_page: int | None
     source_row: int | None
@@ -253,12 +258,45 @@ class AllocationDraftRowResponse(AllocationImportSchema):
     fixed_end_minute: int | None
     entity_mappings: tuple[AllocationEntityMapping, ...]
     validation_issues: tuple[AllocationValidationIssue, ...]
+    matching_status: AllocationMatchStatus | None = None
+    matching_method: AllocationMatchMethod | None = None
+    assigned_hall_label: str | None = None
+    matching_warnings: tuple[AllocationValidationIssue, ...] = ()
+    matching_errors: tuple[AllocationValidationIssue, ...] = ()
+
+
+class AllocationUnmatchedHallSourceRowResponse(AllocationImportSchema):
+    source_role: AllocationSourceRole
+    source_filename: str
+    row_id: UUID
+    source_record_id: UUID
+    source_sheet: str | None = None
+    source_page: int | None = None
+    source_row: int | None = None
+    source_cell_range: str | None = None
+    raw_extracted_values: dict[str, object] = Field(default_factory=dict)
+    normalized_values: dict[str, object] = Field(default_factory=dict)
+    validation_issues: tuple[AllocationValidationIssue, ...] = ()
+    matching_status: AllocationMatchStatus | None = None
+    matching_method: AllocationMatchMethod | None = None
+    assigned_hall_label: str | None = None
+    matching_warnings: tuple[AllocationValidationIssue, ...] = ()
+    matching_errors: tuple[AllocationValidationIssue, ...] = ()
+    related_department_source_record_ids: tuple[UUID, ...] = ()
 
 
 class AllocationDraftPreviewResponse(AllocationImportSchema):
     import_id: PydanticObjectId
     current_revision: int
     items: list[AllocationDraftRowResponse]
+    total: int = Field(ge=0)
+    page: int = Field(ge=1)
+    page_size: int = Field(ge=1, le=100)
+
+
+class AllocationUnmatchedHallRecordsResponse(AllocationImportSchema):
+    import_id: PydanticObjectId
+    items: list[AllocationUnmatchedHallSourceRowResponse]
     total: int = Field(ge=0)
     page: int = Field(ge=1)
     page_size: int = Field(ge=1, le=100)

@@ -15,6 +15,7 @@ from app.models.catalog import (
     SharedResource,
 )
 from app.models.imports import (
+    AllocationImportSourceRow,
     AllocationDraftRevision,
     AllocationDraftRow,
     ConfirmedAllocationRow,
@@ -84,6 +85,7 @@ DOCUMENT_MODELS = [
     VersionRestorationAttempt,
     AllocationDraftRevision,
     AllocationDraftRow,
+    AllocationImportSourceRow,
     ConfirmedAllocationSnapshot,
     ConfirmedAllocationRow,
     TimetableImport,
@@ -111,6 +113,7 @@ __all__ = [
     "DOCUMENT_MODELS",
     "GenerationAlternative",
     "GenerationRun",
+    "AllocationImportSourceRow",
     "AllocationDraftRevision",
     "AllocationDraftRow",
     "ConfirmedAllocationRow",

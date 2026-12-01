@@ -30,6 +30,7 @@ from app.models.imports import (
     AllocationDraftRevision,
     AllocationDraftRevisionStatus,
     AllocationDraftRow,
+    AllocationIssueSeverity,
     AllocationScopeRevision,
     ConfirmedAllocationRow,
     ConfirmedAllocationRowData,
@@ -37,6 +38,7 @@ from app.models.imports import (
     ExternalEntityType,
     TimetableImport,
     compute_allocation_draft_content_sha256,
+    compute_allocation_source_content_sha256,
 )
 from app.models.timetable import Timetable
 from app.models.validation import ValidationScopeRevision
@@ -597,8 +599,24 @@ class AllocationConfirmationService:
                 )
             )
         try:
+            source_content_sha256 = None
+            if import_document.source_files:
+                source_content_sha256 = compute_allocation_source_content_sha256(
+                    import_document.source_files
+                )
+                if source_content_sha256 != import_document.content_sha256.lower():
+                    errors.append(
+                        self._issue(
+                            "source_content_hash_mismatch",
+                            "The stored source-file manifest does not match the import content hash.",
+                            "source_files",
+                        )
+                    )
             if (
-                compute_allocation_draft_content_sha256(rows)
+                compute_allocation_draft_content_sha256(
+                    rows,
+                    source_content_sha256=source_content_sha256,
+                )
                 != revision.content_sha256.lower()
             ):
                 errors.append(
@@ -789,7 +807,7 @@ class AllocationConfirmationService:
                 )
             )
         if any(
-            issue.severity.value == "error"
+            issue.severity == AllocationIssueSeverity.ERROR
             for issue in row.validation_issues
         ):
             errors.append(
@@ -800,6 +818,45 @@ class AllocationConfirmationService:
                     "validation_issues",
                 )
             )
+        AllocationConfirmationService._append_matching_errors(row, errors)
+
+    @staticmethod
+    def _append_matching_errors(
+        row: AllocationDraftRow,
+        errors: list[AllocationConfirmationIssue],
+    ) -> None:
+        seen = {
+            (
+                issue.code,
+                issue.message,
+                issue.field_path,
+                issue.source_sheet,
+                issue.source_row,
+            )
+            for issue in errors
+        }
+        for matching_error in getattr(row, "matching_errors", ()):
+            if matching_error.severity != AllocationIssueSeverity.ERROR:
+                continue
+            field_path = matching_error.field_path or "matching_errors"
+            key = (
+                matching_error.code,
+                matching_error.message,
+                field_path,
+                row.source_sheet,
+                row.source_row,
+            )
+            if key in seen:
+                continue
+            errors.append(
+                AllocationConfirmationService._row_issue(
+                    row,
+                    matching_error.code,
+                    matching_error.message,
+                    field_path,
+                )
+            )
+            seen.add(key)
 
     @staticmethod
     def _validate_row_mappings(

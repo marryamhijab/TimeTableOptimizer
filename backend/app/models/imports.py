@@ -33,6 +33,37 @@ class ImportFormat(StrEnum):
     DOCX = "docx"
 
 
+class AllocationSourceRole(StrEnum):
+    DEPARTMENT = "DEPARTMENT"
+    HALL = "HALL"
+
+
+class AllocationMatchStatus(StrEnum):
+    MATCHED_BY_COURSE_CODE = "MATCHED_BY_COURSE_CODE"
+    MATCHED_BY_SUBJECT_NAME = "MATCHED_BY_SUBJECT_NAME"
+    UNASSIGNED = "UNASSIGNED"
+    MATCH_ERROR = "MATCH_ERROR"
+
+
+class AllocationMatchMethod(StrEnum):
+    COURSE_CODE = "COURSE_CODE"
+    SUBJECT_NAME = "SUBJECT_NAME"
+
+
+class AllocationImportFileSource(ValueModel):
+    model_config = ConfigDict(frozen=True)
+
+    source_role: AllocationSourceRole
+    source_format: ImportFormat
+    content_sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    original_filename: str = Field(min_length=1, max_length=255)
+    file_size_bytes: int = Field(gt=0)
+    storage_key: str = Field(
+        pattern=r"^[0-9a-f]{32}\.(csv|xlsx|xls)$",
+        max_length=37,
+    )
+
+
 class ImportStatus(StrEnum):
     RECEIVED = "received"
     PROCESSING = "processing"
@@ -56,8 +87,45 @@ class TimetableImport(MongoDocument):
     version_id: PydanticObjectId | None = None
     parser_version: str | None = None
     row_counts: dict[str, int] | None = None
-    parser_warnings: tuple[str, ...] = Field(default=(), max_length=50)
+    parser_warnings: tuple[str, ...] = Field(default=(), max_length=100)
+    source_files: tuple[AllocationImportFileSource, ...] = Field(
+        default=(),
+        max_length=2,
+    )
     error_summary: str | None = None
+
+    @model_validator(mode="after")
+    def validate_source_file_manifest(self) -> "TimetableImport":
+        if self.source_files:
+            roles = [source.source_role for source in self.source_files]
+            if (
+                roles.count(AllocationSourceRole.DEPARTMENT) != 1
+                or roles.count(AllocationSourceRole.HALL) > 1
+                or len(roles) not in (1, 2)
+            ):
+                raise ValueError(
+                    "An allocation import requires one Department source and at most one Hall source."
+                )
+            if compute_allocation_source_content_sha256(
+                self.source_files
+            ) != self.content_sha256.lower():
+                raise ValueError(
+                    "The import content hash must cover all source files."
+                )
+            department_source = next(
+                source
+                for source in self.source_files
+                if source.source_role == AllocationSourceRole.DEPARTMENT
+            )
+            if (
+                self.source_format != department_source.source_format
+                or self.original_filename != department_source.original_filename
+                or self.file_size_bytes != department_source.file_size_bytes
+            ):
+                raise ValueError(
+                    "Legacy import metadata must describe the Department source file."
+                )
+        return self
 
     class Settings:
         name = "timetable_imports"
@@ -223,6 +291,8 @@ class AllocationDraftRow(MongoDocument):
     draft_revision_id: PydanticObjectId
     row_id: UUID = Field(default_factory=uuid4)
     source_record_id: UUID = Field(default_factory=uuid4)
+    source_role: AllocationSourceRole = AllocationSourceRole.DEPARTMENT
+    source_filename: str | None = Field(default=None, max_length=255)
     source_sheet: str | None = None
     source_page: int | None = Field(default=None, ge=1)
     source_row: int | None = Field(default=None, ge=1)
@@ -266,6 +336,11 @@ class AllocationDraftRow(MongoDocument):
 
     entity_mappings: tuple[AllocationEntityMapping, ...] = ()
     validation_issues: tuple[AllocationValidationIssue, ...] = ()
+    matching_status: AllocationMatchStatus | None = None
+    matching_method: AllocationMatchMethod | None = None
+    assigned_hall_label: str | None = Field(default=None, max_length=255)
+    matching_warnings: tuple[AllocationValidationIssue, ...] = ()
+    matching_errors: tuple[AllocationValidationIssue, ...] = ()
 
     @model_validator(mode="after")
     def validate_fixed_time(self) -> "AllocationDraftRow":
@@ -332,6 +407,52 @@ class AllocationDraftRow(MongoDocument):
                     ("section_id", ASCENDING),
                 ],
                 name="ix_allocation_draft_revision_section",
+            ),
+        ]
+
+
+class AllocationImportSourceRow(MongoDocument):
+    """Immutable parsed source-row lineage outside the editable draft rows."""
+
+    import_id: PydanticObjectId
+    source_role: AllocationSourceRole
+    source_file_sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    source_filename: str = Field(min_length=1, max_length=255)
+    row_id: UUID
+    source_record_id: UUID
+    source_sheet: str | None = None
+    source_page: int | None = Field(default=None, ge=1)
+    source_row: int | None = Field(default=None, ge=1)
+    source_cell_range: str | None = None
+    raw_extracted_values: dict[str, object] = Field(default_factory=dict)
+    normalized_values: dict[str, object] = Field(default_factory=dict)
+    validation_issues: tuple[AllocationValidationIssue, ...] = ()
+    matching_status: AllocationMatchStatus | None = None
+    matching_method: AllocationMatchMethod | None = None
+    assigned_hall_label: str | None = Field(default=None, max_length=255)
+    matching_warnings: tuple[AllocationValidationIssue, ...] = ()
+    matching_errors: tuple[AllocationValidationIssue, ...] = ()
+    related_department_source_record_ids: tuple[UUID, ...] = ()
+
+    class Settings:
+        name = "allocation_import_source_rows"
+        indexes = [
+            IndexModel(
+                [
+                    ("import_id", ASCENDING),
+                    ("source_role", ASCENDING),
+                    ("row_id", ASCENDING),
+                ],
+                unique=True,
+                name="uq_allocation_import_source_role_row",
+            ),
+            IndexModel(
+                [
+                    ("import_id", ASCENDING),
+                    ("source_role", ASCENDING),
+                    ("source_record_id", ASCENDING),
+                ],
+                name="ix_allocation_import_source_record",
             ),
         ]
 
@@ -410,6 +531,13 @@ class ConfirmedAllocationRowData(ValueModel):
                 "import_id",
                 "draft_revision_id",
                 "raw_extracted_values",
+                "source_role",
+                "source_filename",
+                "matching_status",
+                "matching_method",
+                "assigned_hall_label",
+                "matching_warnings",
+                "matching_errors",
             }
         )
         values["raw_extracted_values_json"] = canonical_allocation_json(
@@ -557,16 +685,54 @@ def canonical_allocation_json(value: object) -> str:
 
 def compute_allocation_draft_content_sha256(
     rows: Sequence[AllocationDraftRow],
+    *,
+    source_content_sha256: str | None = None,
 ) -> str:
+    excluded_fields = {"id", "revision_id", "draft_revision_id"}
+    if source_content_sha256 is None:
+        excluded_fields.update(
+            {
+                "source_role",
+                "source_filename",
+                "matching_status",
+                "matching_method",
+                "assigned_hall_label",
+                "matching_warnings",
+                "matching_errors",
+            }
+        )
     canonical_rows = [
         row.model_dump(
             mode="python",
-            exclude={"id", "revision_id", "draft_revision_id"},
+            exclude=excluded_fields,
         )
         for row in sorted(rows, key=lambda item: str(item.row_id))
     ]
+    content: object = canonical_rows
+    if source_content_sha256 is not None:
+        content = {
+            "rows": canonical_rows,
+            "source_content_sha256": source_content_sha256.lower(),
+        }
+    return hashlib.sha256(canonical_allocation_json(content).encode("utf-8")).hexdigest()
+
+
+def compute_allocation_source_content_sha256(
+    source_files: Sequence[AllocationImportFileSource],
+) -> str:
+    canonical_sources = [
+        {
+            "source_role": source.source_role,
+            "source_format": source.source_format,
+            "content_sha256": source.content_sha256.lower(),
+            "original_filename": source.original_filename,
+            "file_size_bytes": source.file_size_bytes,
+            "storage_key": source.storage_key,
+        }
+        for source in sorted(source_files, key=lambda item: item.source_role.value)
+    ]
     return hashlib.sha256(
-        canonical_allocation_json(canonical_rows).encode("utf-8")
+        canonical_allocation_json(canonical_sources).encode("utf-8")
     ).hexdigest()
 
 

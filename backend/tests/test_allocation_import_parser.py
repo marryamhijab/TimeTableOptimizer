@@ -106,6 +106,25 @@ def test_csv_header_detection_credit_split_and_incomplete_rows(tmp_path):
     )
 
 
+@pytest.mark.parametrize("hall_header", ["Hall", "Hall Code", "Room Code"])
+def test_hall_header_alias_is_preserved_as_a_room_label(
+    tmp_path,
+    hall_header,
+):
+    path = tmp_path / "hall-allocation.csv"
+    path.write_text(
+        f"Course Code,Subject Name,{hall_header}\n"
+        "CS101,Algorithms,Main Hall\n",
+        encoding="utf-8",
+    )
+
+    result = _parse(AllocationWorkbookParser(), path, ImportFormat.CSV)
+
+    assert len(result.rows) == 1
+    assert result.rows[0].normalized_values["room_label"] == "Main Hall"
+    assert result.rows[0].raw_extracted_values[hall_header] == "Main Hall"
+
+
 def test_xlsx_multiple_sheets_merged_title_and_fixed_schedule_values(tmp_path):
     path = tmp_path / "allocations.xlsx"
     _make_xlsx(path)

@@ -10,6 +10,7 @@ from app.models import (
     AcademicTerm,
     AllocationDraftRevision,
     AllocationDraftRow,
+    AllocationImportSourceRow,
     ConfirmedAllocationRow,
     Course,
     CourseOffering,
@@ -162,6 +163,7 @@ _REFERENCE_RULES: dict[type[Document], tuple[ReferenceRule, ...]] = {
     ),
     TimetableExternalMapping: _rules(("import_id", TimetableImport, False)),
     AllocationDraftRevision: _rules(("import_id", TimetableImport, False)),
+    AllocationImportSourceRow: _rules(("import_id", TimetableImport, False)),
     AllocationDraftRow: _rules(
         ("import_id", TimetableImport, False),
         ("draft_revision_id", AllocationDraftRevision, False),
@@ -340,6 +342,10 @@ class ConfirmedAllocationMutationError(ValueError):
     """Raised when a confirmed allocation record is not being inserted."""
 
 
+class AllocationImportSourceMutationError(ValueError):
+    """Raised when immutable allocation source lineage is modified."""
+
+
 class TimetableVersionMutationError(ValueError):
     """Raised when an immutable timetable version record is not being inserted."""
 
@@ -349,6 +355,10 @@ def validate_allocation_persistence_operation(
     operation: Literal["insert", "update", "replace", "delete"],
 ) -> None:
     """Require confirmed allocation records to be append-only in write services."""
+    if isinstance(document, AllocationImportSourceRow) and operation != "insert":
+        raise AllocationImportSourceMutationError(
+            "Allocation source rows may only be inserted."
+        )
     if isinstance(
         document,
         (ConfirmedAllocationSnapshot, ConfirmedAllocationRow),
@@ -434,6 +444,13 @@ async def validate_document_relationships(
         )
         await _validate_allocation_row_domain_relationships(
             document, session=session
+        )
+    elif isinstance(document, AllocationImportSourceRow):
+        await _fetch_fields(
+            TimetableImport,
+            document.import_id,
+            ("_id",),
+            session=session,
         )
     elif isinstance(document, ConfirmedAllocationRow):
         snapshot = await _fetch_fields(

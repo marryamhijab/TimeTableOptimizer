@@ -44,7 +44,17 @@ _HEADER_ALIASES = {
     "teacher": ("teacher", "instructor", "faculty", "assigned teacher"),
     "credit": ("credit hours", "credits", "credit hour", "cr hours", "credit"),
     "class_type": ("class type", "type", "component type"),
-    "room": ("room", "location", "venue", "classroom"),
+    "room": (
+        "room",
+        "room name",
+        "room code",
+        "hall",
+        "hall name",
+        "hall code",
+        "location",
+        "venue",
+        "classroom",
+    ),
     "weekday": ("day", "weekday", "day of week"),
     "start_time": ("start time", "from", "time from", "start"),
     "end_time": ("end time", "to", "time to", "end"),
@@ -659,6 +669,13 @@ class AllocationWorkbookParser:
         normalized = re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
         if not normalized:
             return None
+        if normalized in {
+            "hall code",
+            "hall id",
+            "room code",
+            "room id",
+        }:
+            return "room"
         for field_name, aliases in _HEADER_ALIASES.items():
             if any(
                 normalized == alias

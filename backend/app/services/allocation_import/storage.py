@@ -14,7 +14,7 @@ from pathlib import Path
 from fastapi import UploadFile
 
 from app.core.exceptions import AllocationImportServiceError
-from app.models.imports import ImportFormat
+from app.models.imports import AllocationSourceRole, ImportFormat
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,7 @@ _MAX_XLSX_EXPANDED_BYTES = 50 * 1024 * 1024
 
 @dataclass(frozen=True)
 class StoredAllocationFile:
+    source_role: AllocationSourceRole
     storage_key: str
     format: ImportFormat
     size_bytes: int
@@ -43,7 +44,12 @@ class AllocationFileStorage:
         self.directory = directory
         self.max_upload_bytes = max_upload_bytes
 
-    async def store(self, upload: UploadFile) -> StoredAllocationFile:
+    async def store(
+        self,
+        upload: UploadFile,
+        *,
+        source_role: AllocationSourceRole = AllocationSourceRole.DEPARTMENT,
+    ) -> StoredAllocationFile:
         filename = self._safe_original_filename(upload.filename)
         suffix = Path(filename).suffix.lower()
         source_format = _SUPPORTED_FORMATS.get(suffix)
@@ -87,6 +93,7 @@ class AllocationFileStorage:
             os.replace(temporary_path, final_path)
             temporary_path = None
             return StoredAllocationFile(
+                source_role=source_role,
                 storage_key=storage_key,
                 format=source_format,
                 size_bytes=size,

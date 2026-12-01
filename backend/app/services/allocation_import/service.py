@@ -20,12 +20,18 @@ from app.models.imports import (
     AllocationDraftRevision,
     AllocationDraftRevisionStatus,
     AllocationDraftRow,
+    AllocationImportFileSource,
+    AllocationImportSourceRow,
     AllocationIssueSeverity,
+    AllocationMatchMethod,
+    AllocationMatchStatus,
     AllocationRoomRequirements,
+    AllocationSourceRole,
     AllocationValidationIssue,
     ImportStatus,
     TimetableImport,
     compute_allocation_draft_content_sha256,
+    compute_allocation_source_content_sha256,
 )
 from app.models.catalog import Room
 from app.schemas.allocation_import import (
@@ -38,11 +44,18 @@ from app.schemas.allocation_import import (
     AllocationImportResponse,
     AllocationImportSummaryResponse,
     AllocationSemesterSummary,
+    AllocationUnmatchedHallRecordsResponse,
+    AllocationUnmatchedHallSourceRowResponse,
 )
 from app.services.allocation_import.parser import (
     PARSER_VERSION,
     AllocationWorkbookParser,
     ParsedAllocationRow,
+)
+from app.services.allocation_import.matching import (
+    AllocationMatchingResult,
+    MatchedAllocationSubject,
+    match_allocation_sources,
 )
 from app.services.allocation_import.storage import (
     AllocationFileStorage,
@@ -56,6 +69,21 @@ from app.services.references import (
 
 logger = logging.getLogger(__name__)
 _MAX_PREVIEW_OFFSET = 100_000
+
+
+def _json_safe_source_value(value: Any) -> Any:
+    if isinstance(value, PydanticObjectId):
+        return str(value)
+    if isinstance(value, dict):
+        return {
+            key: _json_safe_source_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, tuple):
+        return tuple(_json_safe_source_value(item) for item in value)
+    if isinstance(value, list):
+        return [_json_safe_source_value(item) for item in value]
+    return value
 
 
 class AllocationImportService:
@@ -76,63 +104,163 @@ class AllocationImportService:
 
     async def upload(
         self,
-        upload: UploadFile,
+        department_file: UploadFile,
+        hall_file: UploadFile | None = None,
         *,
         department_id: PydanticObjectId,
         academic_term_id: PydanticObjectId,
     ) -> AllocationImportResponse:
-        stored: StoredAllocationFile | None = None
+        stored_files: list[StoredAllocationFile] = []
         persisted = False
         try:
-            stored = await self.storage.store(upload)
-            parsed = self.parser.parse(
-                self.storage.resolve(stored.storage_key),
-                stored.format,
+            department_stored = await self.storage.store(
+                department_file,
+                source_role=AllocationSourceRole.DEPARTMENT,
+            )
+            stored_files.append(department_stored)
+            hall_stored = None
+            if hall_file is not None:
+                hall_stored = await self.storage.store(
+                    hall_file,
+                    source_role=AllocationSourceRole.HALL,
+                )
+                stored_files.append(hall_stored)
+
+            department_parsed = self.parser.parse(
+                self.storage.resolve(department_stored.storage_key),
+                department_stored.format,
                 department_id=department_id,
                 academic_term_id=academic_term_id,
-                content_sha256=stored.sha256,
+                content_sha256=department_stored.sha256,
+            )
+            hall_parsed = (
+                self.parser.parse(
+                    self.storage.resolve(hall_stored.storage_key),
+                    hall_stored.format,
+                    department_id=department_id,
+                    academic_term_id=academic_term_id,
+                    content_sha256=hall_stored.sha256,
+                )
+                if hall_stored is not None
+                else None
+            )
+            matching = match_allocation_sources(
+                department_parsed.rows,
+                hall_parsed.rows if hall_parsed is not None else (),
+            )
+            source_files = (self._build_file_source(department_stored),)
+            if hall_stored is not None:
+                source_files += (self._build_file_source(hall_stored),)
+            source_content_sha256 = compute_allocation_source_content_sha256(
+                source_files
             )
             import_id = PydanticObjectId()
             import_document = TimetableImport(
                 id=import_id,
                 status=ImportStatus.VALIDATED,
-                source_format=stored.format,
-                content_sha256=stored.sha256,
-                original_filename=stored.original_filename,
-                storage_uri=stored.storage_key,
-                file_size_bytes=stored.size_bytes,
+                source_format=department_stored.format,
+                content_sha256=source_content_sha256,
+                original_filename=department_stored.original_filename,
+                storage_uri=department_stored.storage_key,
+                file_size_bytes=department_stored.size_bytes,
                 department_id=department_id,
                 academic_term_id=academic_term_id,
                 parser_version=PARSER_VERSION,
+                source_files=source_files,
                 row_counts={
-                    "rows": len(parsed.rows),
-                    "sheets": parsed.sheet_count,
+                    "rows": len(department_parsed.rows),
+                    "department_rows": len(department_parsed.rows),
+                    "hall_rows": (
+                        len(hall_parsed.rows) if hall_parsed is not None else 0
+                    ),
+                    "sheets": department_parsed.sheet_count
+                    + (
+                        hall_parsed.sheet_count
+                        if hall_parsed is not None
+                        else 0
+                    ),
                     "warnings": sum(
-                        len(row.validation_issues) for row in parsed.rows
+                        len(row.validation_issues)
+                        for row in (
+                            *department_parsed.rows,
+                            *(hall_parsed.rows if hall_parsed is not None else ()),
+                        )
                     )
-                    + len(parsed.parser_warnings),
+                    + len(department_parsed.parser_warnings)
+                    + (
+                        len(hall_parsed.parser_warnings)
+                        if hall_parsed is not None
+                        else 0
+                    )
+                    + sum(
+                        len(subject.validation_warnings)
+                        for subject in matching.department_subjects
+                    ),
+                    "matching_errors": sum(
+                        len(subject.validation_errors)
+                        for subject in matching.department_subjects
+                    )
+                    + sum(
+                        len(record.validation_errors)
+                        for record in matching.unmatched_hall_records
+                    ),
+                    "unmatched_hall_records": len(
+                        matching.unmatched_hall_records
+                    ),
                 },
-                parser_warnings=parsed.parser_warnings,
+                parser_warnings=tuple(
+                    f"Department file: {warning}"
+                    for warning in department_parsed.parser_warnings
+                )
+                + (
+                    tuple(
+                        f"Hall file: {warning}"
+                        for warning in hall_parsed.parser_warnings
+                    )
+                    if hall_parsed is not None
+                    else ()
+                ),
             )
             revision_id = PydanticObjectId()
+            department_matches = {
+                row.source_record_id: subject
+                for subject in matching.department_subjects
+                for row in subject.department_rows
+            }
             draft_rows = [
                 self._build_draft_row(
                     parsed_row,
                     import_id=import_id,
                     revision_id=revision_id,
+                    source_filename=department_stored.original_filename,
+                    matched_subject=department_matches[
+                        parsed_row.source_record_id
+                    ],
                 )
-                for parsed_row in parsed.rows
+                for parsed_row in department_parsed.rows
             ]
+            hall_source_rows = (
+                self._build_hall_source_rows(
+                    hall_parsed.rows,
+                    matching,
+                    import_id=import_id,
+                    source_file=hall_stored,
+                )
+                if hall_parsed is not None and hall_stored is not None
+                else []
+            )
             revision = self._build_revision(
                 import_id=import_id,
                 revision_id=revision_id,
                 revision_number=1,
                 rows=draft_rows,
+                source_content_sha256=source_content_sha256,
             )
             await self._persist_upload(
                 import_document,
                 revision,
                 draft_rows,
+                hall_source_rows,
             )
             persisted = True
             return self._import_response(
@@ -169,8 +297,9 @@ class AllocationImportService:
                 "Parsed allocation data failed validation.",
             ) from exc
         finally:
-            if stored is not None and not persisted:
-                self.storage.delete(stored.storage_key)
+            if not persisted:
+                for stored_file in stored_files:
+                    self.storage.delete(stored_file.storage_key)
 
     async def get_import(
         self, import_id: PydanticObjectId
@@ -227,6 +356,75 @@ class AllocationImportService:
             import_id=import_id,
             current_revision=revision.revision,
             items=[AllocationDraftRowResponse.model_validate(row) for row in rows],
+            total=actual_count,
+            page=page,
+            page_size=page_size,
+        )
+
+    async def get_unmatched_hall_records(
+        self,
+        import_id: PydanticObjectId,
+        *,
+        page: int,
+        page_size: int,
+    ) -> AllocationUnmatchedHallRecordsResponse:
+        if (page - 1) * page_size > _MAX_PREVIEW_OFFSET:
+            raise AllocationImportServiceError(
+                422,
+                "Requested Hall-record page exceeds the maximum offset.",
+            )
+        await self._get_import(import_id)
+        collection = AllocationImportSourceRow.get_pymongo_collection()
+        query = {
+            "import_id": import_id,
+            "source_role": AllocationSourceRole.HALL,
+            "$or": [
+                {
+                    "matching_status": {
+                        "$in": [
+                            AllocationMatchStatus.UNASSIGNED,
+                            AllocationMatchStatus.MATCH_ERROR,
+                        ]
+                    }
+                },
+                {"matching_errors.0": {"$exists": True}},
+            ],
+        }
+        try:
+            actual_count = await collection.count_documents(query)
+            cursor = (
+                collection.find(query)
+                .sort([("source_row", 1), ("row_id", 1)])
+                .skip((page - 1) * page_size)
+                .limit(page_size)
+            )
+            documents = await cursor.to_list(length=page_size)
+            rows = [
+                AllocationImportSourceRow(**item) for item in documents
+            ]
+        except (PyMongoError, CollectionWasNotInitialized) as exc:
+            logger.error(
+                "Unmatched Hall source-row read failed (%s)",
+                type(exc).__name__,
+            )
+            raise AllocationImportServiceError(
+                503,
+                "Unmatched Hall source records could not be loaded.",
+            ) from exc
+        return AllocationUnmatchedHallRecordsResponse(
+            import_id=import_id,
+            items=[
+                AllocationUnmatchedHallSourceRowResponse.model_validate(
+                    row
+                ).model_copy(
+                    update={
+                        "normalized_values": _json_safe_source_value(
+                            row.normalized_values
+                        )
+                    }
+                )
+                for row in rows
+            ],
             total=actual_count,
             page=page,
             page_size=page_size,
@@ -352,6 +550,18 @@ class AllocationImportService:
             ]
             return current_rows, row_id
 
+        async def validate_room_assignment(
+            _rows: list[AllocationDraftRow],
+            _import_document: TimetableImport,
+            session: Any,
+        ) -> None:
+            room_id = changes.get("specific_room_id")
+            if room_id is not None:
+                await self._validate_active_rooms(
+                    (room_id,),
+                    session=session,
+                )
+
         return await self._mutate_revision(
             import_id,
             request.expected_revision,
@@ -359,6 +569,7 @@ class AllocationImportService:
             new_or_changed_row=lambda rows, target: next(
                 row for row in rows if row.row_id == target
             ),
+            pre_persist=validate_room_assignment,
         )
 
     async def delete_row(
@@ -527,6 +738,11 @@ class AllocationImportService:
                         revision_id=revision_id,
                         revision_number=previous.revision + 1,
                         rows=revised_rows,
+                        source_content_sha256=(
+                            import_document.content_sha256
+                            if import_document.source_files
+                            else None
+                        ),
                     )
                     await validate_document_references(
                         revision, session=session
@@ -597,6 +813,7 @@ class AllocationImportService:
         import_document: TimetableImport,
         revision: AllocationDraftRevision,
         rows: list[AllocationDraftRow],
+        source_rows: list[AllocationImportSourceRow],
     ) -> None:
         async with self.database_manager.client.start_session() as session:
             async with await session.start_transaction():
@@ -610,6 +827,15 @@ class AllocationImportService:
                     await validate_document_references(rows[0], session=session)
                     await AllocationDraftRow.insert_many(
                         rows,
+                        session=session,
+                    )
+                if source_rows:
+                    await validate_document_references(
+                        source_rows[0],
+                        session=session,
+                    )
+                    await AllocationImportSourceRow.insert_many(
+                        source_rows,
                         session=session,
                     )
 
@@ -739,7 +965,7 @@ class AllocationImportService:
         if missing or inactive:
             raise AllocationImportServiceError(
                 422,
-                "Selected general rooms must exist and be active.",
+                "Selected rooms must exist and be active.",
             )
 
     @staticmethod
@@ -748,18 +974,196 @@ class AllocationImportService:
         *,
         import_id: PydanticObjectId,
         revision_id: PydanticObjectId,
+        source_filename: str,
+        matched_subject: MatchedAllocationSubject,
     ) -> AllocationDraftRow:
+        normalized_values = dict(parsed.normalized_values)
+        normalized_values["room_label"] = matched_subject.assigned_hall_label
         return AllocationDraftRow(
             import_id=import_id,
             draft_revision_id=revision_id,
             row_id=parsed.row_id,
             source_record_id=parsed.source_record_id,
+            source_role=AllocationSourceRole.DEPARTMENT,
+            source_filename=source_filename,
             source_sheet=parsed.source_sheet,
             source_row=parsed.source_row,
             raw_extracted_values=parsed.raw_extracted_values,
             validation_issues=parsed.validation_issues,
-            **parsed.normalized_values,
+            matching_status=matched_subject.status,
+            matching_method=matched_subject.matching_method,
+            assigned_hall_label=matched_subject.assigned_hall_label,
+            matching_warnings=matched_subject.validation_warnings,
+            matching_errors=matched_subject.validation_errors,
+            **normalized_values,
         )
+
+    @staticmethod
+    def _build_file_source(
+        stored: StoredAllocationFile,
+    ) -> AllocationImportFileSource:
+        return AllocationImportFileSource(
+            source_role=stored.source_role,
+            source_format=stored.format,
+            content_sha256=stored.sha256,
+            original_filename=stored.original_filename,
+            file_size_bytes=stored.size_bytes,
+            storage_key=stored.storage_key,
+        )
+
+    @classmethod
+    def _build_hall_source_rows(
+        cls,
+        parsed_rows: tuple[ParsedAllocationRow, ...],
+        matching: AllocationMatchingResult,
+        *,
+        import_id: PydanticObjectId,
+        source_file: StoredAllocationFile,
+    ) -> list[AllocationImportSourceRow]:
+        details: dict[UUID, dict[str, Any]] = {}
+
+        def add_match_details(
+            row: ParsedAllocationRow,
+            *,
+            status: AllocationMatchStatus,
+            method: AllocationMatchMethod | None,
+            assigned_hall_label: str | None,
+            warnings: tuple[AllocationValidationIssue, ...],
+            errors: tuple[AllocationValidationIssue, ...],
+            department_source_record_ids: tuple[UUID, ...] = (),
+        ) -> None:
+            detail = details.setdefault(
+                row.row_id,
+                {
+                    "statuses": [],
+                    "methods": [],
+                    "labels": [],
+                    "warnings": [],
+                    "errors": [],
+                    "department_source_record_ids": set(),
+                },
+            )
+            detail["statuses"].append(status)
+            if method is not None:
+                detail["methods"].append(method)
+            if assigned_hall_label is not None:
+                detail["labels"].append(assigned_hall_label)
+            detail["warnings"].extend(warnings)
+            detail["errors"].extend(errors)
+            detail["department_source_record_ids"].update(
+                department_source_record_ids
+            )
+
+        for subject in matching.department_subjects:
+            department_record_ids = tuple(
+                dict.fromkeys(
+                    row.source_record_id for row in subject.department_rows
+                )
+            )
+            for row in subject.hall_rows:
+                add_match_details(
+                    row,
+                    status=subject.status,
+                    method=subject.matching_method,
+                    assigned_hall_label=subject.assigned_hall_label,
+                    warnings=subject.validation_warnings,
+                    errors=subject.validation_errors,
+                    department_source_record_ids=department_record_ids,
+                )
+
+        for unmatched in matching.unmatched_hall_records:
+            for row in unmatched.hall_rows:
+                add_match_details(
+                    row,
+                    status=AllocationMatchStatus.MATCH_ERROR,
+                    method=None,
+                    assigned_hall_label=None,
+                    warnings=unmatched.validation_warnings,
+                    errors=unmatched.validation_errors,
+                )
+
+        source_rows = []
+        for parsed in parsed_rows:
+            detail = details.get(parsed.row_id)
+            if detail is None:
+                errors = (
+                    AllocationValidationIssue(
+                        code="hall_source_not_accounted_for",
+                        severity=AllocationIssueSeverity.ERROR,
+                        message="The Hall Allocation source row was not represented by the matching result.",
+                        field_path="source_record_id",
+                    ),
+                )
+                status = AllocationMatchStatus.MATCH_ERROR
+                method = None
+                assigned_hall_label = None
+                warnings = ()
+                department_record_ids: tuple[UUID, ...] = ()
+            else:
+                errors = cls._unique_validation_issues(detail["errors"])
+                warnings = cls._unique_validation_issues(detail["warnings"])
+                statuses = set(detail["statuses"])
+                status = (
+                    AllocationMatchStatus.MATCH_ERROR
+                    if errors or len(statuses) != 1
+                    else next(iter(statuses))
+                )
+                methods = set(detail["methods"])
+                method = (
+                    next(iter(methods))
+                    if len(methods) == 1
+                    and status != AllocationMatchStatus.MATCH_ERROR
+                    else None
+                )
+                labels = set(detail["labels"])
+                assigned_hall_label = (
+                    next(iter(labels))
+                    if len(labels) == 1 and status != AllocationMatchStatus.MATCH_ERROR
+                    else None
+                )
+                department_record_ids = tuple(
+                    sorted(detail["department_source_record_ids"], key=str)
+                )
+            source_rows.append(
+                AllocationImportSourceRow(
+                    import_id=import_id,
+                    source_role=source_file.source_role,
+                    source_file_sha256=source_file.sha256,
+                    source_filename=source_file.original_filename,
+                    row_id=parsed.row_id,
+                    source_record_id=parsed.source_record_id,
+                    source_sheet=parsed.source_sheet,
+                    source_row=parsed.source_row,
+                    raw_extracted_values=parsed.raw_extracted_values,
+                    normalized_values=parsed.normalized_values,
+                    validation_issues=parsed.validation_issues,
+                    matching_status=status,
+                    matching_method=method,
+                    assigned_hall_label=assigned_hall_label,
+                    matching_warnings=warnings,
+                    matching_errors=errors,
+                    related_department_source_record_ids=department_record_ids,
+                )
+            )
+        return source_rows
+
+    @staticmethod
+    def _unique_validation_issues(
+        issues: list[AllocationValidationIssue],
+    ) -> tuple[AllocationValidationIssue, ...]:
+        unique: dict[
+            tuple[str, str, str | None, str],
+            AllocationValidationIssue,
+        ] = {}
+        for issue in issues:
+            key = (
+                issue.code,
+                issue.severity.value,
+                issue.field_path,
+                issue.message,
+            )
+            unique.setdefault(key, issue)
+        return tuple(unique.values())
 
     @staticmethod
     def _build_revision(
@@ -768,8 +1172,12 @@ class AllocationImportService:
         revision_id: PydanticObjectId,
         revision_number: int,
         rows: list[AllocationDraftRow],
+        source_content_sha256: str | None = None,
     ) -> AllocationDraftRevision:
-        content_sha256 = compute_allocation_draft_content_sha256(rows)
+        content_sha256 = compute_allocation_draft_content_sha256(
+            rows,
+            source_content_sha256=source_content_sha256,
+        )
         return AllocationDraftRevision(
             id=revision_id,
             import_id=import_id,

@@ -28,6 +28,10 @@ from app.models.imports import (
     AllocationDraftRevisionStatus,
     AllocationDraftRow,
     AllocationEntityMapping,
+    AllocationIssueSeverity,
+    AllocationMatchMethod,
+    AllocationMatchStatus,
+    AllocationValidationIssue,
     ConfirmedAllocationRow,
     ConfirmedAllocationSnapshot,
     ExternalEntityType,
@@ -40,6 +44,8 @@ from app.models.imports import (
 from app.models.validation import ValidationScopeRevision
 from app.schemas.allocation_import import (
     AllocationConfirmationRequest,
+    AllocationDraftRowFields,
+    AllocationDraftRowPatchRequest,
     AllocationGeneralRoomSettingsRequest,
 )
 from app.services.allocation_import.confirmation import (
@@ -475,6 +481,63 @@ def _replace_record(collection, document):
     raise AssertionError("Document to replace was not found.")
 
 
+def _replace_matching_metadata(
+    state,
+    *,
+    status,
+    errors=(),
+    warnings=(),
+    assigned_hall_label=None,
+):
+    row = state["row"].model_copy(
+        update={
+            "matching_status": status,
+            "matching_method": (
+                AllocationMatchMethod.SUBJECT_NAME
+                if status == AllocationMatchStatus.MATCHED_BY_SUBJECT_NAME
+                else None
+            ),
+            "matching_errors": errors,
+            "matching_warnings": warnings,
+            "assigned_hall_label": assigned_hall_label,
+        }
+    )
+    revision = state["revision"].model_copy(
+        update={
+            "content_sha256": compute_allocation_draft_content_sha256([row])
+        }
+    )
+    _replace_record(state["collections"][AllocationDraftRow], row)
+    _replace_record(state["collections"][AllocationDraftRevision], revision)
+    state["row"] = row
+    state["revision"] = revision
+    return row
+
+
+def _assert_matching_confirmation_error(
+    state,
+    matching_issue,
+    *,
+    matching_issues=None,
+):
+    _replace_matching_metadata(
+        state,
+        status=AllocationMatchStatus.MATCH_ERROR,
+        errors=matching_issues or (matching_issue,),
+    )
+    with pytest.raises(AllocationImportServiceError) as error:
+        asyncio.run(state["service"].confirm(state["import_id"], _request()))
+
+    assert error.value.status_code == 422
+    matching_errors = [
+        issue
+        for issue in error.value.errors
+        if issue["code"] == matching_issue.code
+    ]
+    assert len(matching_errors) == 1
+    return matching_errors[0]
+
+
 @pytest.mark.parametrize("room_field", ["general_room_ids", "specific_room_id"])
 def test_draft_validation_rejects_inactive_rooms(
     confirmation_state,
@@ -502,6 +565,203 @@ def test_draft_validation_rejects_inactive_rooms(
         issue.row_id == state["row"].row_id
         for issue in response.errors
         if issue.code == "room_inactive"
+    )
+
+
+def _prepare_unassigned_room_assignment_row(state):
+    collection = state["collections"][AllocationDraftRow]
+    original = AllocationDraftRow.model_validate(collection.documents[0])
+    warning = AllocationValidationIssue(
+        code="subject_name_fallback",
+        severity=AllocationIssueSeverity.WARNING,
+        message="Subject name matching was used.",
+    )
+    error = AllocationValidationIssue(
+        code="hall_record_unmatched",
+        severity=AllocationIssueSeverity.ERROR,
+        message="No Hall source record matched this department row.",
+    )
+    row = original.model_copy(
+        update={
+            "specific_room_id": None,
+            "matching_status": AllocationMatchStatus.UNASSIGNED,
+            "matching_method": None,
+            "matching_warnings": (warning,),
+            "matching_errors": (error,),
+            "assigned_hall_label": None,
+            "source_filename": "department.csv",
+        }
+    )
+    collection.documents[0] = row.model_dump(
+        mode="python",
+        by_alias=True,
+        exclude_none=True,
+    )
+    revision = next(
+        document
+        for document in state["collections"][AllocationDraftRevision].documents
+        if document["_id"] == state["revision_id"]
+    )
+    revision["content_sha256"] = compute_allocation_draft_content_sha256([row])
+    return row
+
+
+def test_specific_room_assignment_creates_revision_and_preserves_matching_data(
+    confirmation_state,
+    monkeypatch,
+):
+    state = confirmation_state
+    original_row = _prepare_unassigned_room_assignment_row(state)
+    original_row_record = copy.deepcopy(
+        state["collections"][AllocationDraftRow].documents[0]
+    )
+    original_revision = copy.deepcopy(
+        state["collections"][AllocationDraftRevision].documents[0]
+    )
+    assigned_room_id = PydanticObjectId()
+    state["collections"][Room].add(
+        Room(
+            id=assigned_room_id,
+            room_identity_key="sci-202",
+            room_code="SCI-202",
+            room_type=RoomType.CLASSROOM,
+            capacity=32,
+            default_allocation_policy=AllocationPolicy.SHARED,
+        )
+    )
+
+    async def skip_reference_validation(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(
+        "app.services.allocation_import.service.validate_document_references",
+        skip_reference_validation,
+    )
+    service = AllocationImportService(
+        state["manager"],
+        state["tmp_path"],
+        max_upload_bytes=100_000,
+    )
+    response = asyncio.run(
+        service.update_row(
+            state["import_id"],
+            original_row.row_id,
+            AllocationDraftRowPatchRequest(
+                expected_revision=1,
+                changes=AllocationDraftRowFields(
+                    specific_room_id=assigned_room_id,
+                ),
+            ),
+        )
+    )
+
+    rows = state["collections"][AllocationDraftRow].documents
+    old_row_record = next(
+        item
+        for item in rows
+        if item["draft_revision_id"] == state["revision_id"]
+    )
+    new_row = AllocationDraftRow.model_validate(
+        next(
+            item
+            for item in rows
+            if item["draft_revision_id"] != state["revision_id"]
+        )
+    )
+    revisions = state["collections"][AllocationDraftRevision].documents
+    old_revision = next(item for item in revisions if item["revision"] == 1)
+    new_revision = next(item for item in revisions if item["revision"] == 2)
+
+    assert response.current_revision == 2
+    assert old_revision["status"] == AllocationDraftRevisionStatus.SUPERSEDED
+    assert old_revision["content_sha256"] == original_revision["content_sha256"]
+    assert old_row_record == original_row_record
+    assert new_row.specific_room_id == assigned_room_id
+    assert new_row.matching_status == AllocationMatchStatus.UNASSIGNED
+    assert new_row.matching_method == original_row.matching_method
+    assert new_row.matching_warnings == original_row.matching_warnings
+    assert new_row.matching_errors == original_row.matching_errors
+    assert new_row.room_label == original_row.room_label
+    assert new_row.assigned_hall_label == original_row.assigned_hall_label
+    assert new_row.source_role == original_row.source_role
+    assert new_row.source_filename == original_row.source_filename
+    assert new_row.source_record_id == original_row.source_record_id
+    assert new_row.source_sheet == original_row.source_sheet
+    assert new_row.source_row == original_row.source_row
+    assert new_row.fixed_weekday == original_row.fixed_weekday
+    assert new_row.fixed_start_minute == original_row.fixed_start_minute
+    assert new_row.fixed_end_minute == original_row.fixed_end_minute
+    assert new_revision["content_sha256"] == compute_allocation_draft_content_sha256(
+        [new_row]
+    )
+    assert new_revision["content_sha256"] != old_revision["content_sha256"]
+
+
+@pytest.mark.parametrize("room_state", ["inactive", "missing"])
+def test_specific_room_assignment_rejects_invalid_room_without_new_revision(
+    confirmation_state,
+    monkeypatch,
+    room_state,
+):
+    state = confirmation_state
+    row = _prepare_unassigned_room_assignment_row(state)
+    room_id = PydanticObjectId()
+    if room_state == "inactive":
+        state["collections"][Room].add(
+            Room(
+                id=room_id,
+                room_identity_key="sci-202",
+                room_code="SCI-202",
+                room_type=RoomType.CLASSROOM,
+                capacity=32,
+                default_allocation_policy=AllocationPolicy.SHARED,
+            )
+        )
+        next(
+            room
+            for room in state["collections"][Room].documents
+            if room["_id"] == room_id
+        )["is_active"] = False
+
+    rows_before = copy.deepcopy(
+        state["collections"][AllocationDraftRow].documents
+    )
+    revisions_before = copy.deepcopy(
+        state["collections"][AllocationDraftRevision].documents
+    )
+
+    async def skip_reference_validation(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(
+        "app.services.allocation_import.service.validate_document_references",
+        skip_reference_validation,
+    )
+    service = AllocationImportService(
+        state["manager"],
+        state["tmp_path"],
+        max_upload_bytes=100_000,
+    )
+    with pytest.raises(AllocationImportServiceError) as error:
+        asyncio.run(
+            service.update_row(
+                state["import_id"],
+                row.row_id,
+                AllocationDraftRowPatchRequest(
+                    expected_revision=1,
+                    changes=AllocationDraftRowFields(
+                        specific_room_id=room_id,
+                    ),
+                ),
+            )
+        )
+
+    assert error.value.status_code == 422
+    assert "exist and be active" in error.value.detail
+    assert state["collections"][AllocationDraftRow].documents == rows_before
+    assert (
+        state["collections"][AllocationDraftRevision].documents
+        == revisions_before
     )
 
 
@@ -675,6 +935,196 @@ def test_draft_validation_rejects_duplicate_row_ids(confirmation_state):
     )
 
     assert any(issue.code == "duplicate_row_identity" for issue in response.errors)
+
+
+def test_conflicting_course_codes_block_confirmation_with_source_details(
+    confirmation_state,
+):
+    state = confirmation_state
+    issue = AllocationValidationIssue(
+        code="course_code_conflict",
+        severity=AllocationIssueSeverity.ERROR,
+        message=(
+            "Course Codes conflict: department 'CS101' and hall 'CS102'. "
+            "Subject Name fallback is not allowed."
+        ),
+        field_path="course_code",
+    )
+
+    returned = _assert_matching_confirmation_error(state, issue)
+
+    assert returned["message"] == issue.message
+    assert returned["field_path"] == "course_code"
+    assert returned["row_id"] == str(state["row"].row_id)
+    assert returned["source_sheet"] == state["row"].source_sheet
+    assert returned["source_row"] == state["row"].source_row
+    assert not state["collections"][ConfirmedAllocationSnapshot].documents
+    assert not state["collections"][ConfirmedAllocationRow].documents
+    assert (
+        state["collections"][AllocationDraftRevision].documents[0]["status"]
+        == AllocationDraftRevisionStatus.DRAFT
+    )
+    assert state["events"][-1] == ("transaction", "rollback")
+
+
+def test_ambiguous_matching_error_blocks_confirmation(confirmation_state):
+    state = confirmation_state
+    issue = AllocationValidationIssue(
+        code="multiple_hall_matches",
+        severity=AllocationIssueSeverity.ERROR,
+        message="More than one Hall Allocation record could match this subject.",
+        field_path="course_name",
+    )
+
+    returned = _assert_matching_confirmation_error(
+        state,
+        issue,
+        matching_issues=(issue, issue),
+    )
+
+    assert returned["code"] == issue.code
+    assert returned["message"] == issue.message
+    assert returned["field_path"] == "course_name"
+    assert state["events"][-1] == ("transaction", "rollback")
+
+
+def test_missing_matching_identifiers_block_confirmation(confirmation_state):
+    state = confirmation_state
+    issue = AllocationValidationIssue(
+        code="missing_subject_identifiers",
+        severity=AllocationIssueSeverity.ERROR,
+        message=(
+            "Both Course Code and Subject Name are missing from the required "
+            "Department Allocation source row."
+        ),
+        field_path="course_code",
+    )
+
+    returned = _assert_matching_confirmation_error(state, issue)
+
+    assert returned["code"] == "missing_subject_identifiers"
+    assert returned["message"] == issue.message
+    assert returned["row_id"] == str(state["row"].row_id)
+
+
+def test_matching_warning_does_not_block_confirmation(confirmation_state):
+    state = confirmation_state
+    warning = AllocationValidationIssue(
+        code="subject_name_fallback",
+        severity=AllocationIssueSeverity.WARNING,
+        message=(
+            "Matched by normalized Subject Name because a Course Code was "
+            "missing."
+        ),
+        field_path="course_name",
+    )
+    _replace_matching_metadata(
+        state,
+        status=AllocationMatchStatus.MATCHED_BY_SUBJECT_NAME,
+        warnings=(warning,),
+        assigned_hall_label="Hall 2",
+    )
+
+    response = asyncio.run(
+        state["service"].confirm(state["import_id"], _request())
+    )
+
+    assert response.row_count == 1
+    persisted_row = AllocationDraftRow.model_validate(
+        state["collections"][AllocationDraftRow].documents[0]
+    )
+    assert persisted_row.matching_warnings == (warning,)
+    assert persisted_row.matching_errors == ()
+    assert state["events"][-1] == ("transaction", "commit")
+
+
+def test_unassigned_subject_without_matching_error_remains_confirmable(
+    confirmation_state,
+):
+    state = confirmation_state
+    row = _replace_matching_metadata(
+        state,
+        status=AllocationMatchStatus.UNASSIGNED,
+    ).model_copy(
+        update={
+            "room_label": None,
+            "specific_room_id": None,
+            "general_room_ids": (),
+        }
+    )
+    revision = state["revision"].model_copy(
+        update={
+            "content_sha256": compute_allocation_draft_content_sha256([row])
+        }
+    )
+    _replace_record(state["collections"][AllocationDraftRow], row)
+    _replace_record(state["collections"][AllocationDraftRevision], revision)
+    state["row"] = row
+    state["revision"] = revision
+
+    response = asyncio.run(
+        state["service"].confirm(state["import_id"], _request())
+    )
+
+    assert response.row_count == 1
+    assert state["row"].matching_status == AllocationMatchStatus.UNASSIGNED
+    assert state["row"].specific_room_id is None
+    assert state["row"].general_room_ids == ()
+    confirmed_row = state["collections"][ConfirmedAllocationRow].documents[0]
+    assert confirmed_row["data"].get("specific_room_id") is None
+    assert confirmed_row["data"]["general_room_ids"] == ()
+
+
+def test_legacy_draft_without_matching_metadata_still_confirms(
+    confirmation_state,
+):
+    state = confirmation_state
+    stored_row = state["collections"][AllocationDraftRow].documents[0]
+    for field in (
+        "matching_status",
+        "matching_method",
+        "matching_warnings",
+        "matching_errors",
+    ):
+        stored_row.pop(field, None)
+
+    response = asyncio.run(
+        state["service"].confirm(state["import_id"], _request())
+    )
+
+    assert response.row_count == 1
+    assert state["events"][-1] == ("transaction", "commit")
+
+
+def test_existing_validation_errors_still_block_confirmation(confirmation_state):
+    state = confirmation_state
+    row = state["row"].model_copy(
+        update={
+            "validation_issues": (
+                AllocationValidationIssue(
+                    code="invalid_source_value",
+                    severity=AllocationIssueSeverity.ERROR,
+                    message="The source value is invalid.",
+                    field_path="course_code",
+                ),
+            )
+        }
+    )
+    revision = state["revision"].model_copy(
+        update={
+            "content_sha256": compute_allocation_draft_content_sha256([row])
+        }
+    )
+    _replace_record(state["collections"][AllocationDraftRow], row)
+    _replace_record(state["collections"][AllocationDraftRevision], revision)
+
+    with pytest.raises(AllocationImportServiceError) as error:
+        asyncio.run(state["service"].confirm(state["import_id"], _request()))
+
+    assert error.value.status_code == 422
+    assert any(issue["code"] == "draft_row_has_errors" for issue in error.value.errors)
+    assert not state["collections"][ConfirmedAllocationSnapshot].documents
+    assert state["events"][-1] == ("transaction", "rollback")
 
 
 def test_confirm_persists_verified_snapshot_and_retrieves_rows(
